@@ -10,9 +10,9 @@
 | agent.py | 组件分别识别、官方卸载计划、摘要/授权/确认、执行后复查 |
 | network.py | 软件下载的 TLS、摘要、大小/超时/重试、可信备用源、离线验证 |
 | forwarder.py | 官方固定 Realm、ELF 检查、规则与服务、失败回滚 |
-| traffic.py | 新任务授权、手动下载、日/月/任务预算、固定/加权随机调度、暂停恢复 |
-| downloader.py | 有界 HTTP 并行读取、共享实时总限速、下行测速、分段空缺续传 |
-| compat/traffic_scheduler.py | 可独立运行的旧引擎，保留来源随机与冷却，挂接统一额度上限 |
+| traffic.py | 新任务授权、大陆 IP 预检与多源切换、手动下载、日/月/任务预算、固定/加权随机调度、暂停恢复 |
+| downloader.py | 有界 HTTP 并行读取、共享实时总限速、双向 NIC 带宽动态避让、速率抖动、分级 SO_RCVBUF、拥塞长退避 |
+| compat/traffic_scheduler.py | 可独立运行的旧引擎，含大陆 IP 归属/防污染解析与预检、来源随机与冷却，挂接统一额度上限 |
 | backup.py / maintenance.py | allowlist 备份/恢复、受校验更新、保留模块的管理器卸载 |
 | services/ / traffic_daemon.py | systemd 定时器与 OpenRC 等价入口，均默认不启用新任务 |
 

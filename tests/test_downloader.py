@@ -79,7 +79,8 @@ class DownloaderTests(unittest.TestCase):
         self.cfg = defaults()
         self.cfg['traffic'].update(authorized_urls=['http://example.com/file', 'http://example.com/stream',
                                                   'http://example.com/retry'], mbps=8, max_runtime=20,
-                                   cooldown_min_seconds=0, cooldown_max_seconds=0)
+                                   cooldown_min_seconds=0, cooldown_max_seconds=0,
+                                   rate_jitter=False, adaptive_concurrency=False)
         save_config(self.ctx, self.cfg)
         self.at = dt.datetime(2026, 11, 6, 12, tzinfo=dt.timezone.utc)
         if os.name != 'posix':

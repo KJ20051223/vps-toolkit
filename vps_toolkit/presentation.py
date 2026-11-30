@@ -20,6 +20,8 @@ STATES.update({'ready': '可执行', 'blocked': '未满足执行条件', 'exclud
                'idle': '等待下次任务', 'connecting': '正在连接', 'receiving': '正在下载',
                'between_requests': '分块已结算，准备下一块', 'not_run': '未执行'})
 STATES['cooldown'] = '任务间隔：随机等待'
+STATES.update({'congestion': '疑似限速/拥塞长退避', 'congestion_cooldown': '疑似限速/拥塞长退避',
+               'region_mismatch': '非目标地区或 DNS 污染', 'unreachable': '预检不可连通'})
 LABELS = {'saved': '已保存至', 'exported': '已导出至', 'archive': '备份文件', 'files': '文件数量/列表',
           'output': '执行输出', 'returncode': '退出状态', 'note': '说明', 'reason': '原因', 'action': '操作',
           'version': '版本', 'installed': '当前版本', 'available': '可用版本', 'sha256': 'SHA256',
@@ -52,7 +54,17 @@ LABELS = {'saved': '已保存至', 'exported': '已导出至', 'archive': '备�
           'reserve_mbps': '业务预留 Mbps', 'authorized_urls': '已授权下载地址', 'region': '目标地区',
           'state_dir': '统计目录', 'times': '固定时刻', 'window': '允许时段', 'hourly_weights': '小时权重',
           'strategy': '下载策略', 'ratio': '目标上行:下行', 'ratio_interface': '计量网卡设置',
-          'ratio_tolerance_pct': '比例容差 %', 'ratio_schedule': '补流调度', 'legacy_timer_preserved': '检测到旧定时配置'}
+          'ratio_tolerance_pct': '比例容差 %', 'ratio_schedule': '补流调度', 'legacy_timer_preserved': '检测到旧定时配置',
+          'rate_jitter': '每批速率随机抖动', 'rate_jitter_min_ratio': '抖动下限比例',
+          'adaptive_concurrency': '低速自动低并发', 'congestion_backoff_enabled': '疑似限速/拥塞长退避',
+          'congestion_speed_ratio': '拥塞低速阈值比例', 'congestion_slow_batches': '连续低速批数阈值',
+          'congestion_retry_threshold': '临时重试触发阈值', 'congestion_cooldown_min_seconds': '拥塞退避最少秒数',
+          'congestion_cooldown_max_seconds': '拥塞退避最多秒数', 'source_health': '下载源预检与冷却',
+          'congestion_health': '速率健康度与退避状态', 'cooldown_reason': '退避类型',
+          'cooldown_remaining_seconds': '退避剩余秒数', 'cooldown_detail': '退避说明',
+          'consecutive_slow_batches': '连续低速批数', 'consecutive_transient_retries': '累计临时重试次数',
+          'last_effective_mbps': '最近有效负载 Mbps', 'last_target_mbps': '最近目标限速 Mbps',
+          'address': '解析 IP', 'country': 'IP 归属'}
 
 
 def clean(value):
@@ -172,6 +184,14 @@ def traffic_settings(item):
     row('最大连接数', item['max_concurrency'])
     row('每批目标时间', '{} 秒'.format(item.get('batch_seconds', 8)))
     row('批次随机间隔', '{}–{} 秒'.format(item.get('cooldown_min_seconds', 5), item.get('cooldown_max_seconds', 10)))
+    row('速率随机抖动', '开启（{:.0f}%–100%）'.format(item.get('rate_jitter_min_ratio', 0.6) * 100)
+        if item.get('rate_jitter', True) else '关闭')
+    row('低速自适应并发', '开启（≤10 Mbps 限 1–2 连接）' if item.get('adaptive_concurrency', True) else '关闭')
+    if item.get('link_mbps') is not None:
+        row('共享链路/业务预留', '{} / {} Mbps（双向 TX+RX 动态避让）'.format(item['link_mbps'], item.get('reserve_mbps', 0)))
+    row('拥塞长退避', '开启（{:.0f}–{:.0f} 秒）'.format(
+        item.get('congestion_cooldown_min_seconds', 900), item.get('congestion_cooldown_max_seconds', 1800))
+        if item.get('congestion_backoff_enabled', True) else '关闭')
     if item.get('strategy') == 'ratio':
         for key in ('ratio', 'ratio_schedule', 'ratio_interface', 'ratio_tolerance_pct'):
             row(LABELS[key], item.get(key))
@@ -191,6 +211,18 @@ def traffic_status(value):
     if value.get('machine_traffic'):
         section('整机累计比例')
         tree(value['machine_traffic'])
+    health_state = value.get('congestion_health') or {}
+    if (health_state.get('cooldown_remaining_seconds', 0) > 0
+            or health_state.get('consecutive_slow_batches', 0) > 0
+            or health_state.get('consecutive_transient_retries', 0) > 0):
+        section('速率健康度与退避状态')
+        tree(health_state)
+    if value.get('source_health'):
+        section('已跳过/冷却中的下载源')
+        for url, info in value['source_health'].items():
+            reason = scalar(info.get('reason') or info.get('error', '冷却中'))
+            extra = ' ({} / {})'.format(info.get('address'), info.get('country')) if info.get('address') else ''
+            row(url, '{}{} · {}'.format(reason, extra, info.get('error', '')))
     jobs = value.get('jobs', [])[-5:]
     if jobs:
         section('最近下载任务')
@@ -227,8 +259,15 @@ def render_progress(value):
         row('本次任务还剩', size(max(0, value['requested_bytes'] - value['received_bytes'])))
     row('当前有效负载速度', '{:.2f} Mbps'.format(value['speed_mbps']))
     row('设置限速', '{} Mbps'.format(value['configured_mbps']))
+    if value.get('effective_rate_mbps') is not None:
+        row('当批动态限速上限', '{:.2f} Mbps'.format(value['effective_rate_mbps']))
+    if value.get('external_mbps') is not None and value['external_mbps'] > 0:
+        row('外部业务双向占用', '{:.2f} Mbps'.format(value['external_mbps']))
     if value.get('cooldown_remaining_seconds', 0) > 0:
-        row('下批开始前还需等待', '{:.1f} 秒'.format(value['cooldown_remaining_seconds']))
+        label = '疑似限速/拥塞长退避剩余' if value.get('cooldown_reason') == 'congestion' else '下批开始前还需等待'
+        row(label, '{:.1f} 秒'.format(value['cooldown_remaining_seconds']))
+        if value.get('cooldown_detail'):
+            row('退避原因', value['cooldown_detail'])
     if 'connections' in value:
         row('连接数 / 配置上限', '{} / {}'.format(value['connections'], value['max_concurrency']))
         row('下载方式', '仅下行测速' if value['download_mode'] == 'speedtest' else '文件分段下载')

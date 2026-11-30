@@ -24,10 +24,16 @@ def reporter(directory, data, requested=None, job_id=None, offset=0):
                       status='between_requests' if final else 'receiving' if actual else 'connecting',
                       entry='新下载入口' if job_id else '兼容旧入口 · 当前分块')
         record['cooldown_until'] = getattr(update, 'cooldown_until', 0)
+        record['cooldown_reason'] = getattr(update, 'cooldown_reason', 'normal')
+        record['cooldown_detail'] = getattr(update, 'cooldown_detail', '')
         if record['cooldown_until'] > stamp:
             record.update(status='cooldown', bytes_per_second=0)
         record['connections'] = getattr(update, 'connections', 1)
         record['download_mode'] = getattr(update, 'mode', 'file')
+        if getattr(update, 'effective_rate_mbps', None) is not None:
+            record['effective_rate_mbps'] = round(update.effective_rate_mbps, 3)
+        if getattr(update, 'external_mbps', None) is not None:
+            record['external_mbps'] = round(update.external_mbps, 3)
         try:
             write_json(Path(directory) / 'progress.json', record)
         except OSError:
@@ -86,7 +92,7 @@ def ratio_preview(ctx, item):
 
 def snapshot(ctx, at=None):
     from . import traffic
-    from .downloader import cooldown_until
+    from .downloader import cooldown_state
     item = traffic.validate(configuration(ctx)['traffic'])
     current = at or traffic.moment(item['timezone'])
     directory = ctx.path(item['state_dir'])
@@ -116,6 +122,8 @@ def snapshot(ctx, at=None):
                   requested_bytes=total, percent=min(100, amount * 100 / total) if total else None,
                   task_remaining_bytes=max(0, total - amount) if total else None,
                   speed_mbps=speed * 8 / 1e6, configured_mbps=traffic.effective_rate(item),
+                  effective_rate_mbps=live.get('effective_rate_mbps') if active else None,
+                  external_mbps=live.get('external_mbps') if active else None,
                   connections=live.get('connections', 0) if active else 0,
                   max_concurrency=item['max_concurrency'], download_mode=item.get('download_mode', 'file'),
                   eta_seconds=max(0, (total - amount) / speed) if total and speed else None,
@@ -124,7 +132,16 @@ def snapshot(ctx, at=None):
                   paused=item['paused'], enabled=item['enabled'], strategy=item['strategy'],
                   update_age_seconds=round(age, 1) if live else None,
                   note='每秒刷新；实时已接收量尚待当前分块结算，最终配额以已结算字节为准。')
-    result['cooldown_remaining_seconds'] = max(0, cooldown_until(directory) - time.time()) if item['cooldown_max_seconds'] else 0
+    cd = cooldown_state(directory)
+    is_congestion = cd['reason'] == 'congestion'
+    remaining_cd = max(0, cd['until'] - time.time())
+    if not is_congestion and not item['cooldown_max_seconds']:
+        remaining_cd = 0
+    if is_congestion and not item['congestion_backoff_enabled']:
+        remaining_cd = 0
+    result['cooldown_remaining_seconds'] = remaining_cd
+    result['cooldown_reason'] = cd['reason'] if remaining_cd > 0 else 'normal'
+    result['cooldown_detail'] = cd['detail'] if remaining_cd > 0 else ''
     if result['cooldown_remaining_seconds'] > 0 and not item['paused']:
         result.update(status='cooldown', speed_mbps=0, eta_seconds=None)
     if item['strategy'] == 'ratio':

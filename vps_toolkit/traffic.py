@@ -43,14 +43,30 @@ def moment(timezone='system', timestamp=None):
 
 def validate(item):
     ratio.validate(item)
-    for name, default in (('batch_seconds', 8.0), ('cooldown_min_seconds', 5.0), ('cooldown_max_seconds', 10.0)):
+    for name, default in (('batch_seconds', 8.0), ('cooldown_min_seconds', 5.0), ('cooldown_max_seconds', 10.0),
+                          ('rate_jitter_min_ratio', 0.6), ('congestion_speed_ratio', 0.4),
+                          ('congestion_cooldown_min_seconds', 900.0), ('congestion_cooldown_max_seconds', 1800.0)):
         item.setdefault(name, default)
         if type(item[name]) not in (float, int) or not math.isfinite(item[name]):
             raise Error(name + ' 必须为有限数字')
+    for name, default in (('rate_jitter', True), ('adaptive_concurrency', True), ('congestion_backoff_enabled', True)):
+        item.setdefault(name, default)
+        if type(item[name]) is not bool:
+            raise Error(name + ' 必须为布尔值')
+    for name, default in (('congestion_slow_batches', 3), ('congestion_retry_threshold', 3)):
+        item.setdefault(name, default)
+        if type(item[name]) is not int or not 1 <= item[name] <= 20:
+            raise Error(name + ' 须为 1–20 的整数')
     if not 1 <= item['batch_seconds'] <= 30:
         raise Error('每批目标下载时间须在 1–30 秒之间')
-    if not 0 <= item['cooldown_min_seconds'] <= item['cooldown_max_seconds'] <= 300:
-        raise Error('随机间隔须满足 0 ≤ 最小秒数 ≤ 最大秒数 ≤ 300')
+    if not 0 <= item['cooldown_min_seconds'] <= item['cooldown_max_seconds'] <= 600:
+        raise Error('随机间隔须满足 0 ≤ 最小秒数 ≤ 最大秒数 ≤ 600')
+    if not 0.2 <= item['rate_jitter_min_ratio'] <= 1.0:
+        raise Error('速率抖动下限比例须在 0.2–1.0 之间')
+    if not 0.1 <= item['congestion_speed_ratio'] <= 0.9:
+        raise Error('拥塞低速判定比例须在 0.1–0.9 之间')
+    if not 0 <= item['congestion_cooldown_min_seconds'] <= item['congestion_cooldown_max_seconds'] <= 7200:
+        raise Error('拥塞长退避须满足 0 ≤ 最小秒数 ≤ 最大秒数 ≤ 7200')
     for field in ('daily_bytes', 'monthly_bytes', 'task_bytes', 'max_runtime', 'max_concurrency'):
         if type(item.get(field)) is not int or item[field] <= 0:
             raise Error(field + ' 必须是正整数')
@@ -85,6 +101,8 @@ def validate(item):
         parsed = urlsplit(url)
         if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username or parsed.password or parsed.fragment:
             raise Error('测试 URL 必须是无凭据和片段的 HTTP(S) 地址')
+    if item.get('region') == 'mainland':
+        item['region'] = 'cn'
     if item.get('region') not in ('cn', 'overseas'):
         raise Error('下载地区须为 cn 或 overseas')
     return item
@@ -198,6 +216,7 @@ def initialize_meter(ctx, item=None):
 
 
 def status(ctx, at=None):
+    from .downloader import cooldown_state
     item = validate(configuration(ctx)['traffic'])
     with engine.locked(ctx.path(item['state_dir'])):
         directory, path, data, at = ledger(ctx, item, at)
@@ -206,12 +225,73 @@ def status(ctx, at=None):
         if machine is not None:
             machine['fillable_now_bytes'] = min(machine['needed_bytes'], remaining(item, directory, data))
             machine['limited_by_budget'] = machine['needed_bytes'] > machine['fillable_now_bytes']
+        source_health = engine.load_health(directory)
+        cooldown = cooldown_state(directory)
     jobs = [read_json(p) for p in sorted((task_directory(ctx) / 'jobs').glob('*.json'))[-30:]]
+    now_ts = time.time()
+    cooldown_remaining = max(0.0, cooldown['until'] - now_ts)
+    if cooldown['reason'] != 'congestion' and item['cooldown_max_seconds'] == 0:
+        cooldown_remaining = 0.0
+    if cooldown['reason'] == 'congestion' and not item['congestion_backoff_enabled']:
+        cooldown_remaining = 0.0
+    congestion_health = {
+        'cooldown_reason': cooldown['reason'] if cooldown_remaining > 0 else 'normal',
+        'cooldown_remaining_seconds': round(cooldown_remaining, 1),
+        'cooldown_detail': cooldown['detail'] if cooldown_remaining > 0 else '',
+        'consecutive_slow_batches': cooldown['consecutive_slow_batches'],
+        'consecutive_transient_retries': cooldown['consecutive_transient_retries'],
+        'last_effective_mbps': cooldown['last_effective_mbps'],
+        'last_target_mbps': cooldown['last_target_mbps'],
+    }
     return dict(time=at.isoformat(), settings=item, today_bytes=data['download']['bytes'],
                 monthly_remaining=month_remaining, remaining_bytes=remaining(item, directory, data), jobs=jobs,
-                machine_traffic=machine,
+                machine_traffic=machine, source_health=source_health, congestion_health=congestion_health,
                 legacy_timer_preserved=ctx.path('/etc/systemd/system/traffic-scheduler.timer').exists(),
                 note='仅统计有效负载；协议开销另计。下载任务共用计量锁；任务内多连接共用一个实时限速器。')
+
+
+def _select_authorized_source(candidates, pinned, region, network, source_health, failed_sources):
+    last_error = None
+    now_ts = time.time()
+    for candidate in candidates:
+        if candidate in failed_sources:
+            continue
+        if not pinned and source_health.get(candidate, {}).get('until', 0) > now_ts:
+            continue
+        if not hasattr(network, 'preflight'):
+            return candidate, None
+        try:
+            info = network.preflight(candidate, region)
+            engine.log('下载源预检通过：{} -> IP={} ({})'.format(candidate, info['address'], info['country']))
+            source_health.pop(candidate, None)
+            return candidate, info
+        except engine.ERRORS as exc:
+            cause = getattr(exc, 'original', exc)
+            is_region = isinstance(cause, engine.RegionMismatchError)
+            delay = 1800 if is_region else 300
+            reason = 'region_mismatch' if is_region else 'unreachable'
+            entry = {
+                'until': time.time() + delay,
+                'error': str(cause),
+                'reason': reason,
+                'checked_at': time.time(),
+            }
+            if getattr(cause, 'address', None):
+                entry['address'] = cause.address
+            if getattr(cause, 'country', None):
+                entry['country'] = cause.country
+            source_health[candidate] = entry
+            failed_sources.add(candidate)
+            last_error = cause
+            if pinned:
+                engine.log('指定下载源预检失败 {}：{}'.format(candidate, cause))
+                raise cause
+            engine.log('跳过下载源 {}（原因：{}），切换至下一个已授权源'.format(candidate, cause))
+    if isinstance(last_error, engine.RegionMismatchError):
+        raise last_error
+    if last_error is not None:
+        raise OSError('所有已授权下载源均未通过预检: ' + str(last_error))
+    raise OSError('所有已授权下载源均在冷却中，请稍后重试或检查 traffic status 中的源状态')
 
 
 def download(ctx, size=None, mbps=None, url=None, max_runtime=None, expected_sha256=None,
@@ -220,6 +300,7 @@ def download(ctx, size=None, mbps=None, url=None, max_runtime=None, expected_sha
     if item['paused']:
         raise Error('下载已暂停，请先 traffic resume')
     urls = item['authorized_urls']
+    pinned = url is not None
     url = url or (urls[0] if urls else None)
     if not url or url not in urls:
         raise Error('先使用 traffic authorize URL 明确授权 HTTP(S) 测试资源')
@@ -241,9 +322,10 @@ def download(ctx, size=None, mbps=None, url=None, max_runtime=None, expected_sha
     job_path = jobs / (identifier + '.json')
     job = read_json(job_path) if job_id else None
     if job:
-        if job['status'] not in ('paused', 'stopped', 'interrupted') or expected_sha256 or job.get('sha256'):
+        if job['status'] not in ('paused', 'stopped', 'interrupted', 'cooldown') or expected_sha256 or job.get('sha256'):
             raise Error('该任务不可恢复；要求完整 SHA256 的任务须从头重新校验')
         amount, url = job['requested_bytes'], job['url']
+        pinned = True
         if amount > item['task_bytes']:
             raise Error('原任务超过当前每任务预算，拒绝恢复')
         if url not in urls:
@@ -256,7 +338,7 @@ def download(ctx, size=None, mbps=None, url=None, max_runtime=None, expected_sha
         job = dict(id=identifier, url=url, requested_bytes=amount, received_bytes=0, status='running',
                    started=moment(item['timezone']).isoformat(), sha256=expected_sha256, ignore_ratio=ignore_ratio,
                    download_mode=item.get('download_mode', 'file'))
-    from .downloader import Session, batch_bytes
+    from .downloader import Session, batch_bytes, cooldown_until
     pacer = Session(ctx, mbps=mbps, pending=job.get('pending_ranges'))
     pacer.identifier = identifier
     hasher = hashlib.sha256() if expected_sha256 else None
@@ -267,6 +349,10 @@ def download(ctx, size=None, mbps=None, url=None, max_runtime=None, expected_sha
         write_json(task_directory(ctx) / 'active.json', dict(id=identifier, pid=os.getpid()))
         write_json(job_path, dict(job, status='running'))
         network = network or engine.Network(engine.load_geo(directory))
+        source_health = engine.load_health(directory)
+        source_health_dirty = False
+        failed_sources = set()
+        preflight_done = set()
         retries = 0
         started = time.monotonic()
         if at is None:
@@ -278,7 +364,6 @@ def download(ctx, size=None, mbps=None, url=None, max_runtime=None, expected_sha
                     pacer.wait_ready(directory, progress.reporter(directory, data, requested=amount,
                                      job_id=identifier, offset=offset))
                     item = validate(configuration(ctx)['traffic'])
-                    rate = pacer.settings()['rate']
                     flags = read_json(task_directory(ctx) / 'control.json', {})
                     if flags.get('stop') == identifier or flags.get('pause'):
                         job['status'] = 'paused' if flags.get('pause') else 'stopped'
@@ -296,8 +381,23 @@ def download(ctx, size=None, mbps=None, url=None, max_runtime=None, expected_sha
                         if budget <= 0:
                             job['status'] = 'ratio_satisfied'
                             break
-                    piece = min(amount - offset, budget, batch_bytes(rate,
-                                1 if hasher else item['max_concurrency'], item['batch_seconds']))
+                    if url not in preflight_done or url in failed_sources:
+                        candidates = [url] if pinned else list(item['authorized_urls'])
+                        before_health = json.dumps(source_health, sort_keys=True)
+                        url, info = _select_authorized_source(
+                            candidates, pinned, item['region'], network, source_health, failed_sources)
+                        if json.dumps(source_health, sort_keys=True) != before_health:
+                            source_health_dirty = True
+                        preflight_done.add(url)
+                        job['url'] = url
+                        if info is not None:
+                            job['resolved_ip'] = info['address']
+                            job['resolved_country'] = info['country']
+                    pacer.prepare_batch()
+                    live_settings = pacer.settings()
+                    rate = live_settings['rate']
+                    connections = 1 if hasher else pacer.effective_concurrency(live_settings)
+                    piece = min(amount - offset, budget, batch_bytes(rate, connections, item['batch_seconds']))
                     before = data['download']['bytes']
                     try:
                         kind = 'generated' if urlsplit(url).hostname == 'speed.cloudflare.com' and urlsplit(url).path == '/__down' else 'file'
@@ -307,6 +407,24 @@ def download(ctx, size=None, mbps=None, url=None, max_runtime=None, expected_sha
                                         progress=progress.reporter(directory, data, requested=amount, job_id=identifier, offset=offset))
                         retries = 0
                     except engine.ERRORS as exc:
+                        cause = getattr(exc, 'original', exc)
+                        if isinstance(cause, engine.RegionMismatchError):
+                            source_health[url] = {
+                                'until': time.time() + 1800,
+                                'error': str(cause),
+                                'reason': 'region_mismatch',
+                                'address': getattr(cause, 'address', None),
+                                'country': getattr(cause, 'country', None),
+                                'checked_at': time.time(),
+                            }
+                            source_health_dirty = True
+                            failed_sources.add(url)
+                            preflight_done.discard(url)
+                            engine.log('下载源 {} 地区校验失败（{}），已标记跳过'.format(url, cause))
+                            if not pinned and hasher is None and (offset == 0 or item.get('download_mode', 'file') == 'speedtest'):
+                                pacer.pending = []
+                                continue
+                            raise
                         retries += 1
                         if getattr(exc, 'attempts_exhausted', False) or retries >= 3 or not engine.transient(exc):
                             raise
@@ -316,6 +434,10 @@ def download(ctx, size=None, mbps=None, url=None, max_runtime=None, expected_sha
                         job['received_bytes'] = offset
                         job['pending_ranges'] = pacer.pending
                         write_json(job_path, job)
+                    if offset < amount and pacer.last_cooldown_reason == 'congestion' and cooldown_until(directory) - time.time() > 60:
+                        job['status'] = 'cooldown'
+                        job['cooldown_detail'] = pacer.last_cooldown_detail
+                        break
                     if time.monotonic() - started >= runtime:
                         raise engine.Stop('任务运行时间已到')
                 if offset >= amount:
@@ -338,6 +460,8 @@ def download(ctx, size=None, mbps=None, url=None, max_runtime=None, expected_sha
             if active.exists():
                 active.unlink()
             engine.atomic_json(directory / 'geo.json', network.cache if hasattr(network, 'cache') else {})
+            if source_health_dirty or (directory / 'source-health.json').exists():
+                engine.atomic_json(directory / 'source-health.json', source_health)
             if item['strategy'] == 'ratio':
                 ratio.sample(ctx, item)
         return job
@@ -357,6 +481,7 @@ def set_control(ctx, action):
 
 
 def tick(ctx, at=None):
+    from .downloader import cooldown_state
     item = validate(configuration(ctx)['traffic'])
     at = at or moment(item['timezone'])
     directory = ctx.path(item['state_dir'])
@@ -364,6 +489,11 @@ def tick(ctx, at=None):
         machine = ratio.sample(ctx, item) if item['strategy'] == 'ratio' else None
         if not item['enabled'] or item['paused']:
             return {'skipped': True}
+        state = cooldown_state(directory)
+        if item['congestion_backoff_enabled'] and state['reason'] == 'congestion' and state['until'] > time.time():
+            return {'skipped': True, 'reason': 'congestion_cooldown',
+                    'cooldown_remaining_seconds': round(state['until'] - time.time(), 1),
+                    'detail': state['detail']}
         directory, path, data, _ = ledger(ctx, item, at)
         minute = at.hour * 60 + at.minute
         config_hash = hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()

@@ -81,6 +81,34 @@ def auto_interfaces(ctx):
     return names(sorted(routes)[0][1])
 
 
+def read_counters(ctx, selector='auto'):
+    """Read instantaneous /proc/net/dev RX/TX totals without writing machine-meter.json."""
+    selected = auto_interfaces(ctx) if selector == 'auto' else names(selector)
+    try:
+        rx_total = tx_total = 0
+        seen = set()
+        for line in ctx.path('/proc/net/dev').read_text().splitlines():
+            if ':' not in line:
+                continue
+            name, values = line.rsplit(':', 1)
+            name, values = name.strip(), values.split()
+            if name not in selected:
+                continue
+            if len(values) < 16:
+                raise ValueError('网卡统计字段不完整')
+            rx, tx = int(values[0]), int(values[8])
+            if min(rx, tx) < 0:
+                raise ValueError('网卡计数为负数')
+            rx_total += rx
+            tx_total += tx
+            seen.add(name)
+        if seen != set(selected):
+            raise ValueError('所选网卡不存在')
+        return {'interfaces': sorted(seen), 'rx': rx_total, 'tx': tx_total}
+    except (OSError, ValueError) as exc:
+        raise Error('无法读取 Linux 网卡统计: ' + str(exc))
+
+
 def snapshot(ctx, selected):
     try:
         boot = ctx.path('/proc/sys/kernel/random/boot_id').read_text().strip()

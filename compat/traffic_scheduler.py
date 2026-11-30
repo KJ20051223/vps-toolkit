@@ -21,7 +21,7 @@ import tempfile
 import time
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
-VERSION = '3.4.1'
+VERSION = '3.4.2'
 PLAN_VERSION = 2
 PLAN_WORK_SECONDS = 40
 # Adjustable estimates, not measurements of real users or upload traffic.
@@ -61,6 +61,14 @@ class Stop(Exception):
     pass
 
 
+class RegionMismatchError(OSError):
+    def __init__(self, message, host=None, address=None, country=None):
+        super().__init__(message)
+        self.host = host
+        self.address = address
+        self.country = country
+
+
 class DownloadHTTPError(OSError):
     def __init__(self, status, address, country, retry_after=None):
         super().__init__('下载 HTTP {}，目标 IP={} ({})'.format(status, address, country))
@@ -87,6 +95,8 @@ def retry_delay(value):
 def transient(error):
     if getattr(error, 'original', None) is not None:
         return transient(error.original)
+    if isinstance(error, RegionMismatchError):
+        return False
     if isinstance(error, DownloadHTTPError):
         return error.status in (408, 425, 429) or 500 <= error.status <= 599
     return not isinstance(error, (ValueError, ssl.SSLCertVerificationError))
@@ -364,24 +374,54 @@ class Network:
         self.context = ssl.create_default_context()
         self.preferred = {}
 
-    def resolve(self, host, port):
+    @staticmethod
+    def _is_mainland_region(region):
+        return region in ('cn', 'mainland')
+
+    def _doh_resolve(self, host, region=None):
+        # Mainland mode strictly prefers AliDNS DoH to avoid overseas CDN responses from foreign resolvers.
+        resolvers = ('https://dns.alidns.com/resolve?',) if self._is_mainland_region(region) else (
+            'https://dns.alidns.com/resolve?', 'https://dns.google/resolve?')
+        for base in resolvers:
+            try:
+                data = json_get(base + urlencode({'name': host, 'type': 'A'}))
+                addresses = list(dict.fromkeys(
+                    x['data'] for x in data.get('Answer', [])
+                    if x.get('type') == 1 and ipaddress.ip_address(x['data']).is_global))
+                if addresses:
+                    return addresses
+            except ERRORS:
+                continue
+        return []
+
+    def resolve(self, host, port, region=None):
         try:
-            addresses = list(dict.fromkeys(r[4][0] for r in socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)))
-            addresses = [ip for ip in addresses if ipaddress.ip_address(ip).is_global]
+            raw_addresses = list(dict.fromkeys(
+                r[4][0] for r in socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)))
+            addresses = [ip for ip in raw_addresses if ipaddress.ip_address(ip).is_global]
         except socket.gaierror:
             addresses = []
         if not addresses:
-            # Handles local proxy fake-IP DNS without altering system resolver settings.
-            for base in ('https://dns.alidns.com/resolve?', 'https://dns.google/resolve?'):
+            # Handles local proxy fake-IP or poisoned non-global DNS without altering system resolver settings.
+            addresses = self._doh_resolve(host, region=region)
+        elif self._is_mainland_region(region):
+            # If system DNS only returned overseas/polluted global IPs, also query AliDNS DoH for mainland candidates.
+            has_cn = False
+            for ip in addresses[:3]:
                 try:
-                    data = json_get(base + urlencode({'name': host, 'type': 'A'}))
-                    addresses = [x['data'] for x in data.get('Answer', [])
-                                 if x.get('type') == 1 and ipaddress.ip_address(x['data']).is_global]
-                    if addresses:
+                    if self.country(ip) == 'CN':
+                        has_cn = True
                         break
                 except ERRORS:
                     continue
+            if not has_cn:
+                doh_addresses = self._doh_resolve(host, region=region)
+                for ip in reversed(doh_addresses):
+                    if ip not in addresses:
+                        addresses.insert(0, ip)
         if not addresses:
+            if self._is_mainland_region(region):
+                raise RegionMismatchError('无法解析公网 IPv4（可能存在 DNS 污染）: ' + host, host=host)
             raise OSError('无法解析公网 IPv4: ' + host)
         return addresses
 
@@ -398,25 +438,66 @@ class Network:
         self.cache[address] = {'country': country, 'at': time.time()}
         return country
 
-    def connect(self, url, region):
-        p = parse_url(url)
-        port = p.port or (443 if p.scheme == 'https' else 80)
-        last = OSError('没有符合所选地区的公网 IPv4: ' + p.hostname)
-        addresses = self.resolve(p.hostname, port)
-        preferred = self.preferred.get((p.hostname, port))
+    def _ordered_addresses(self, host, port, region):
+        try:
+            addresses = list(self.resolve(host, port, region))
+        except TypeError:
+            addresses = list(self.resolve(host, port))
+        preferred = self.preferred.get((host, port))
         if preferred in addresses:
             addresses.remove(preferred)
             addresses.insert(0, preferred)
+        return addresses
+
+    def _verify_address(self, host, address, region):
+        try:
+            if not ipaddress.ip_address(address).is_global:
+                raise RegionMismatchError('{} 非公网 IP（疑似 DNS 污染）'.format(address),
+                                          host=host, address=address, country='NON_GLOBAL')
+        except ValueError:
+            raise RegionMismatchError('{} 不是有效 IPv4 地址'.format(address), host=host, address=address)
+        country = self.country(address)
+        if (country == 'CN') != self._is_mainland_region(region):
+            raise RegionMismatchError('{} 归属 {}，与选择区域不符'.format(address, country),
+                                      host=host, address=address, country=country)
+        return country
+
+    def preflight(self, url, region, timeout=5):
+        p = parse_url(url)
+        port = p.port or (443 if p.scheme == 'https' else 80)
+        last = RegionMismatchError('没有符合所选地区的公网 IPv4: ' + p.hostname, host=p.hostname)
+        addresses = self._ordered_addresses(p.hostname, port, region)
+        for address in addresses[:5]:
+            raw = None
+            try:
+                country = self._verify_address(p.hostname, address, region)
+                raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                raw.settimeout(timeout)
+                raw.connect((address, port))
+                self.preferred[(p.hostname, port)] = address
+                return {'url': url, 'host': p.hostname, 'address': address, 'country': country}
+            except ERRORS as error:
+                last = error
+            finally:
+                if raw is not None:
+                    raw.close()
+        if isinstance(last, RegionMismatchError):
+            raise last
+        raise OSError(str(last))
+
+    def connect(self, url, region, rcvbuf=None):
+        p = parse_url(url)
+        port = p.port or (443 if p.scheme == 'https' else 80)
+        last = RegionMismatchError('没有符合所选地区的公网 IPv4: ' + p.hostname, host=p.hostname)
+        addresses = self._ordered_addresses(p.hostname, port, region)
+        buf = BLOCK if rcvbuf is None else max(4096, int(rcvbuf))
         for address in addresses[:5]:
             raw = conn = None
             try:
-                country = self.country(address)
-                if (country == 'CN') != (region == 'cn'):
-                    last = OSError('{} 归属 {}，与选择区域不符'.format(address, country))
-                    continue
+                country = self._verify_address(p.hostname, address, region)
                 raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 raw.settimeout(10)
-                raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, BLOCK)
+                raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, buf)
                 raw.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, BLOCK)
                 raw.connect((address, port))
                 if p.scheme == 'https':
@@ -431,6 +512,8 @@ class Network:
                 if conn is not None:
                     conn.close()
                 last = error
+        if isinstance(last, RegionMismatchError):
+            raise last
         raise OSError(str(last))
 
 
@@ -629,6 +712,9 @@ def run_session(config, data, path, directory, network, metric='bytes', health=N
                 return True
         before = data[direction]['confirmed']
         try:
+            if selected.get(direction) != target and hasattr(network, 'preflight'):
+                checked = network.preflight(target['url'], item['region'])
+                log('下载源预检通过：{} -> IP={} ({})'.format(target['name'], checked['address'], checked['country']))
             transfer(network, direction, item, target, amount, directory, data, path, pacers[direction])
             selected[direction] = target
             if data[direction]['confirmed'] <= before:
@@ -638,6 +724,7 @@ def run_session(config, data, path, directory, network, metric='bytes', health=N
             log('{}目标失败 {}: {}'.format(LABEL[direction], target['name'], error))
             url = target['url']
             attempts[url] = attempts.get(url, 0) + 1
+            cause = getattr(error, 'original', error)
             retryable = transient(error)
             if retryable and attempts[url] < 3:
                 delay = (2 if attempts[url] == 1 else 5) + rng.uniform(0, 1)
@@ -649,8 +736,15 @@ def run_session(config, data, path, directory, network, metric='bytes', health=N
                 delay = max(delay, getattr(error, 'retry_after', 0))
                 failed[direction].add(url)
                 log('{}本时段跳过，冷却 {} 秒'.format(target['name'], delay))
-            health[url] = {'until': time.time() + delay, 'error': str(error),
-                           'status': getattr(error, 'status', None)}
+            entry = {'until': time.time() + delay, 'error': str(error),
+                     'status': getattr(error, 'status', None)}
+            if isinstance(cause, RegionMismatchError):
+                entry['reason'] = 'region_mismatch'
+                if cause.address:
+                    entry['address'] = cause.address
+                if cause.country:
+                    entry['country'] = cause.country
+            health[url] = entry
             selected.pop(direction, None)
 
 

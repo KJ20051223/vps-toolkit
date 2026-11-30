@@ -297,12 +297,12 @@ def configure_time(ctx):
 
 def configure_download(ctx):
     item = configuration(ctx)['traffic']
-    print('所有连接共用总限速；测速仅下行，数据自动清理，仍计入日/月预算。\n')
+    print('所有连接共用总限速；≤10 Mbps 建议 1–2 连接以降低源站单 IP 限速风险。\n')
     mode = ask('方式：1 文件分段 / 2 仅下行测速', '2' if item.get('download_mode') == 'speedtest' else '1')
     if mode not in ('1', '2'):
         raise Error('方式请选择 1 或 2')
     run(ctx, ['traffic', 'configure', '--download-mode', 'file' if mode == '1' else 'speedtest',
-              '--max-concurrency', ask('最大连接数（1–32，建议 4）', item['max_concurrency']),
+              '--max-concurrency', ask('最大连接数（1–32，≤10 Mbps 建议 1–2）', item['max_concurrency']),
               '--mbps', ask('所有连接合计限速 Mbps（运行中修改生效）', item['mbps'])])
 
 
@@ -312,6 +312,21 @@ def configure_batches(ctx):
     run(ctx, ['traffic', 'configure', '--batch-seconds', ask('每批目标下载秒数（1–30）', item.get('batch_seconds', 8)),
               '--cooldown-min-seconds', ask('随机等待最少秒数', item.get('cooldown_min_seconds', 5)),
               '--cooldown-max-seconds', ask('随机等待最多秒数', item.get('cooldown_max_seconds', 10))])
+
+
+def configure_lightweight(ctx):
+    item = configuration(ctx)['traffic']
+    print('适配轻量服务器共享带宽与抗限速策略；修改不影响已有流量统计。\n')
+    jitter = ask('开启每批速率随机抖动（0.6x–1.0x）？y/N', 'y' if item.get('rate_jitter', True) else 'n').lower()
+    adaptive = ask('≤10 Mbps 自动收紧并发（1–2 连接）？y/N', 'y' if item.get('adaptive_concurrency', True) else 'n').lower()
+    backoff = ask('开启疑似限速/拥塞自动长退避？y/N', 'y' if item.get('congestion_backoff_enabled', True) else 'n').lower()
+    command = ['traffic', 'configure',
+               '--rate-jitter' if jitter == 'y' else '--no-rate-jitter',
+               '--adaptive-concurrency' if adaptive == 'y' else '--no-adaptive-concurrency',
+               '--congestion-backoff' if backoff == 'y' else '--no-congestion-backoff',
+               '--congestion-cooldown-min-seconds', ask('拥塞长退避最少秒数（默认 900）', item.get('congestion_cooldown_min_seconds', 900)),
+               '--congestion-cooldown-max-seconds', ask('拥塞长退避最多秒数（默认 1800）', item.get('congestion_cooldown_max_seconds', 1800))]
+    run(ctx, command)
 
 
 def ratio_seed(ctx):
@@ -352,7 +367,8 @@ def traffic_menu(ctx):
                ('14', '实时下载进度（每秒刷新）', lambda: watch_progress(ctx)),
                ('15', '切换下载模式（固定额度 / 累计比例）', lambda: configure_strategy(ctx)),
                ('16', '多连接 / 仅下行测速 / 实时限速', lambda: configure_download(ctx)),
-               ('17', '每批下载大小 / 任务随机间隔', lambda: configure_batches(ctx))]
+               ('17', '每批下载大小 / 任务随机间隔', lambda: configure_batches(ctx)),
+               ('18', '防限速 / 速率抖动 / 拥塞长退避', lambda: configure_lightweight(ctx))]
     submenu(ctx, '下载任务调度', entries)
 
 

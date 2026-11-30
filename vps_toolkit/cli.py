@@ -103,13 +103,21 @@ def parser(human=False):
     q.add_argument('--remove', action='store_true')
     q = t.add_parser('configure')
     for flag in ('daily-gb', 'monthly-gb', 'task-gb', 'mbps', 'link-mbps', 'reserve-mbps',
-                 'batch-seconds', 'cooldown-min-seconds', 'cooldown-max-seconds'):
+                 'batch-seconds', 'cooldown-min-seconds', 'cooldown-max-seconds',
+                 'rate-jitter-min-ratio', 'congestion-speed-ratio',
+                 'congestion-cooldown-min-seconds', 'congestion-cooldown-max-seconds'):
         q.add_argument('--' + flag, type=float)
-    for flag in ('max-runtime', 'max-concurrency'):
+    for flag in ('max-runtime', 'max-concurrency', 'congestion-slow-batches', 'congestion-retry-threshold'):
         q.add_argument('--' + flag, type=int)
+    for flag, dest in (('rate-jitter', 'rate_jitter'),
+                       ('adaptive-concurrency', 'adaptive_concurrency'),
+                       ('congestion-backoff', 'congestion_backoff_enabled')):
+        group = q.add_mutually_exclusive_group()
+        group.add_argument('--' + flag, dest=dest, action='store_true', default=None)
+        group.add_argument('--no-' + flag, dest=dest, action='store_false', default=None)
     for flag in ('timezone', 'times', 'window', 'hourly-weights'):
         q.add_argument('--' + flag)
-    q.add_argument('--region', choices=['cn', 'overseas'])
+    q.add_argument('--region', choices=['cn', 'mainland', 'overseas'])
     q.add_argument('--download-mode', choices=['file', 'speedtest'], help='分段文件下载或仅下行测速')
     q.add_argument('--strategy', choices=['quota', 'ratio'])
     q.add_argument('--ratio', help='上行:下行，例如 1:2')
@@ -251,7 +259,11 @@ def traffic_dispatch(ctx, args):
                 item[name + '_bytes'] = int(value * 1e9)
         for name in ('mbps', 'link_mbps', 'reserve_mbps', 'max_runtime', 'max_concurrency', 'region',
                      'strategy', 'ratio', 'ratio_interface', 'ratio_schedule', 'ratio_tolerance_pct', 'download_mode',
-                     'batch_seconds', 'cooldown_min_seconds', 'cooldown_max_seconds'):
+                     'batch_seconds', 'cooldown_min_seconds', 'cooldown_max_seconds',
+                     'rate_jitter', 'rate_jitter_min_ratio', 'adaptive_concurrency',
+                     'congestion_backoff_enabled', 'congestion_speed_ratio',
+                     'congestion_slow_batches', 'congestion_retry_threshold',
+                     'congestion_cooldown_min_seconds', 'congestion_cooldown_max_seconds'):
             value = getattr(args, name)
             if value is not None:
                 item[name] = value

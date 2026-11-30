@@ -1,6 +1,6 @@
 # VPS Toolkit
 
-Linux VPS 命令行工具，合并原 traffic-scheduler 的定时下行、手动下载测试、PF/Realm 管理、云平台检测与客户机 Agent 审计。版本 **3.4.1**。
+Linux VPS 命令行工具，合并原 traffic-scheduler 的定时下行、手动下载测试、PF/Realm 管理、云平台检测与客户机 Agent 审计。版本 **3.4.2**。
 
 **升级保留已有下载任务的启停状态、原配置、当日统计与运行中的 Realm；新自动下载任务默认关闭。** 不修改 SSH、防火墙、安全组、系统 Python 或 libc，不新增网站、TLS 监听或远程管理端口。HTTPS 仅作为下载客户端使用。
 
@@ -61,6 +61,25 @@ sudo vps-toolkit traffic status
 `traffic test` 是 `traffic download` 的别名，默认 10 MB。可加 `--mbps 2 --max-runtime 120`，只能进一步降低配置上限；可加 `--sha256 完整摘要` 校验本次逻辑下载内容（有序单连接）。URL 必须属于配置地区（默认大陆），可 `traffic configure --region overseas` 切换海外。
 
 ## 多连接与仅下行测速（3.4.0）
+
+### 轻量服务器防限速、双向带宽避让与国内 IP 预检（3.4.2）
+
+针对阿里云轻量应用服务器（出入方向共享带宽、低突发容忍度）及公共镜像站防刷场景，新增以下默认开启的保护机制（保留原有配额、锁、`progress.json`、`cooldown.json` 与 `machine-meter.json` 边界）：
+
+- **中国大陆 IP 预检与多源自动切换**：默认 `region=cn`（兼容 `--region mainland` 自动归一化为 `cn`）。发起分块前先做 DNS 解析、IP 归属与 TCP 连通性预检；若系统 DNS 解析结果全为非大陆（含港澳台/海外 CDN）或疑似污染 IP，会使用阿里 DoH（`dns.alidns.com`）复核且不回退海外解析器。预检不通过时记录原因到 `source-health.json` 与 `traffic status`，并自动切换至下一个已授权大陆源；重定向后仍逐次复检目标 IP。
+- **双向带宽动态感知**：配置 `--link-mbps` 与 `--reserve-mbps` 后，下载循环周期性只读采样 `/proc/net/dev` 出口网卡的实时 `TX + RX` 速率，扣除本工具自身下行负载得到外部业务双向占用，并实时下调当前批次的令牌桶上限，避免下行与业务上行叠加占满共享带宽（不写入 `machine-meter.json`，不可读时自动回退静态上限）。
+- **速率抖动、分级 `SO_RCVBUF` 与低速低并发**：默认开启每批速率随机抖动（`[0.6 * target_mbps, 1.0 * target_mbps]`，严格不超 `--mbps`）、按速率档位在建连前设置较小的 `SO_RCVBUF`（`8–32 KiB`）削弱 TCP 慢启动尖峰，以及 `≤ 10 Mbps` 自动收紧并发（`≤ 5 Mbps` 限 1 连接、`5–10 Mbps` 限 2 连接）。
+- **疑似限速/拥塞自动长退避**：若连续 3 批有效载荷速率低于当批动态目标限速的 40%，或临时网络超时重试累计达到 3 次，自动触发 15–30 分钟（默认 900–1800 秒，可配置）长退避并持久化写入 `cooldown.json`，`traffic status` / `progress` 显示退避原因与剩余时间，定时任务在退避期间自动跳过。
+
+菜单 **10 → 18 防限速 / 速率抖动 / 拥塞长退避** 可调整，命令等价：
+
+```sh
+sudo vps-toolkit traffic configure --rate-jitter --rate-jitter-min-ratio 0.6 \
+  --adaptive-concurrency --congestion-backoff \
+  --congestion-cooldown-min-seconds 900 --congestion-cooldown-max-seconds 1800
+# 如需恢复恒定上限或手动固定并发：
+sudo vps-toolkit traffic configure --no-rate-jitter --no-adaptive-concurrency
+```
 
 ### 自适应分块与每批随机等待（3.4.1）
 
