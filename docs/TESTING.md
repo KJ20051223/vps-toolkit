@@ -1,3 +1,11 @@
+# 3.4.2 轻量服务器防限速、双向带宽避让与国内 IP 预检
+
+新增 `tests/test_lightweight.py` 13 项回归，覆盖中国大陆 IP 预检与阿里 DoH 抗污染解析、海外/非大陆节点跳过与多授权源切换、`source-health.json` / `traffic status` 原因记录、基于 `/proc/net/dev` 的双向 `TX+RX` 带宽动态避让（扣除自身下行避免自干扰且不改写 `machine-meter.json`）、默认开启的每批速率抖动（0.6x–1.0x）、建连前按速率档位设置 `SO_RCVBUF`、`≤10 Mbps` 自适应低并发（1–2 连接）、连续 3 批有效速率低于当批动态目标 40% 及高频超时重试触发 15–30 分钟长退避（持久化写入 `cooldown.json` 并在 `tick` / `progress` / `status` 中体现）以及菜单 `10 → 18` 与 CLI 校验。
+
+本地 Windows / Python 3.13 共 **194 项回归通过，8 项 POSIX 专属检查跳过**；Python 3.8 语法检查（37 文件）、`config.example.json` 校验、`MANIFEST.json` 31 项运行时摘要核对以及 `install.sh` / `services/vps-toolkit-traffic.openrc` / `ci/platform.sh` Shell 语法检查全部通过。
+
+运行时代码提交：`fb6718ed9f65cd784dd796fc09e9049b45384567`；单文件安装器 SHA256：`35cc1551c5a9cec96e7d5a01c4c567c256abcf11f6d3033910210b38c1d18e38`。
+
 # 3.4.1 自适应大分块与随机任务间隔
 
 新增按总速率计算多连接分块、50 Mbps/4 连接的一批 50 MB 真实 HTTP Range 下载、连续批次精确偏移与等待、随机 5–10 秒持久化间隔、重建进程不重抽间隔、等待时暂停且不建立下载连接、等待后复核新额度、间隔进度显示、菜单保留限速与启停状态、错误源取消后仍可换源等检查。实际分块下载内容全部自动清理；不同入口共用一份预留与结算，不因扩大分块突破配额。
