@@ -225,3 +225,10 @@ class MenuTests(unittest.TestCase):
         self.assertIn('hello', out.getvalue())
         self.assertNotIn('\033', out.getvalue())
         self.assertNotIn('\x00', out.getvalue())
+
+    def test_pf_repair_menu_executes_xwpf_script_and_waits_for_zero(self):
+        calls = []
+        self.ctx.run = lambda argv, **kwargs: (calls.append(argv), subprocess.CompletedProcess(argv, 0, '', ''))[1]
+        self.assertEqual(self.interact(['6', '0', '0']), 0)
+        self.assertEqual(calls, [['bash', '-c', cli.forwarder.XWPF_REPAIR_SCRIPT]])
+        self.assertIn('安装/修复 xwPF', self.out.getvalue())

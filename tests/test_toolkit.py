@@ -379,6 +379,24 @@ class ToolkitTests(unittest.TestCase):
         with self.assertRaises(Error):
             forwarder.rule(self.ctx, 'add', listen='127.0.0.1:5555', remote='1.1.1.1:443', apply=True)
         self.assertEqual(path.read_bytes(), original)
+    def test_pf_repair_runs_xwpf_mirror_script_and_restores_placeholder_on_failure(self):
+        shortcut = self.ctx.path('/usr/local/bin/pf')
+        atomic(shortcut, '#!/bin/sh\n# VPS_TOOLKIT_MANAGED\nexec /opt/vps-toolkit/current/run.py pf "$@"\n', 0o755)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(['pf', 'repair'], self.ctx), 0)
+        self.assertEqual(self.runner.calls[-1], ['bash', '-c', forwarder.XWPF_REPAIR_SCRIPT])
+        self.assertIn('https://v4.gh-proxy.org/https://raw.githubusercontent.com/zywe03/realm-xwPF/main',
+                      forwarder.XWPF_REPAIR_SCRIPT)
+        self.assertIn('bash /tmp/xwpf-install/xwPF.sh install', forwarder.XWPF_REPAIR_SCRIPT)
+        atomic(shortcut, '#!/bin/sh\n# VPS_TOOLKIT_MANAGED\n', 0o755)
+        def fail_bash(argv, **kwargs):
+            if argv[0] == 'bash':
+                raise Error('network error')
+            return self.runner(argv, **kwargs)
+        self.ctx.run = fail_bash
+        with self.assertRaises(Error):
+            forwarder.repair(self.ctx)
+        self.assertIn('VPS_TOOLKIT_MANAGED', shortcut.read_text())
     def test_address_rejects_command_injection_and_bad_ports(self):
         for value in ['1.1.1.1:99999', '$(id):80', '127.0.0.1:80\nExecStart=/bin/sh']:
             with self.assertRaises(Error):

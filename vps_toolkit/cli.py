@@ -352,6 +352,8 @@ def dispatch(ctx, args):
             return {'exported': args.file}
         ctx.require_root()
         if args.action in ('install', 'repair'):
+            if args.action == 'repair' and not args.archive:
+                return forwarder.repair(ctx, interactive=sys.stdin.isatty() and sys.stdout.isatty())
             return forwarder.install(ctx, archive=args.archive, restart=args.restart)
         if args.action == 'service':
             result = service(ctx, configuration(ctx)['forwarder']['service'], args.operation, check=True)
@@ -385,9 +387,9 @@ def wizard(ctx):
         if identifier:
             output(agent.remove(ctx, identifier, dry_run=True), human=True)
             print('先核实官方文档和程序 SHA256，再执行 agent remove；不会在向导中自动卸载。')
-    if input('安装/修复 Realm 二进制？不重启现有服务。[y/N]: ').strip().lower() == 'y':
+    if input('安装/修复 PF（xwPF / Realm）？[y/N]: ').strip().lower() == 'y':
         ctx.require_root()
-        output(forwarder.install(ctx), human=True)
+        output(forwarder.repair(ctx, interactive=sys.stdin.isatty() and sys.stdout.isatty()), human=True)
     if input('进行手动下载测试？将计入预算。[y/N]: ').strip().lower() == 'y':
         url = input('已获授权的测试 URL: ').strip()
         if url:

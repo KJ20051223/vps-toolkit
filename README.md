@@ -1,6 +1,6 @@
 # VPS Toolkit
 
-专为 Linux VPS（尤其是阿里云、腾讯云等轻量应用服务器）打造的命令行运维工具箱，当前版本 **v3.4.2**。
+专为 Linux VPS（尤其是阿里云、腾讯云等轻量应用服务器）打造的命令行运维工具箱，当前版本 **v3.4.3**。
 
 它把日常最折腾的几件事整合进了一个工具里：
 - **下行流量管理**：支持「按上下行比例自动补下行」（如维持 `1:2` 比例）和「按日/月预算定时消耗流量」，流式读取完自动丢弃，**不占硬盘空间**。
@@ -157,15 +157,18 @@ sudo vps-toolkit traffic stop                                      # 停止当�
 
 ---
 
-## 功能详解二：Realm 端口转发管理（`pf`）
+## 功能详解二：PF / Realm 端口转发管理（`pf`）
 
-内置固定版本 Realm `v2.9.6` 安装与维护逻辑，默认拉取官方 `x86_64` / `ARM64` 的 `musl` 静态编译包（自动校验 SHA256 与 ELF 架构，不依赖系统高版本 `glibc`），同时无缝兼容机器上已有的 `/etc/realm/config.json` 与旧版 `pf` 快捷命令（可通过 `sudo vps-toolkit pf legacy` 进入旧菜单）。
+主菜单 **6 安装/修复 PF**（或命令 `sudo vps-toolkit pf repair`）会通过 `gh-proxy` 加速源自动拉取 [`zywe03/realm-xwPF`](https://github.com/zywe03/realm-xwPF) 脚本，校验内容与语法并替换加速源后直接执行 `xwPF.sh install`；安装完成后可直接在终端输入 `pf` 唤出原版可视化面板。
+
+同时工具箱自身也内置了兼容 `/etc/realm/config.json` 的命令行规则管理与离线静态包安装能力（Realm `v2.9.6` `musl` 版）：
 
 ```sh
-# 诊断当前转发环境 / 安装或修复 Realm 二进制（默认不重启正在运行的服务）
+# 诊断当前转发环境 / 通过加速源一键安装或修复 xwPF（安装后可直接输 pf 进入原版面板）
 sudo vps-toolkit pf diagnose
 sudo vps-toolkit pf repair
-# 国内离线安装 Realm（提前下载官方 tar.gz 上传到服务器，仍会自动校验官方 SHA256）
+
+# 完全离线环境手动安装静态版 Realm（提前下载官方 tar.gz 上传到服务器，自动校验 SHA256）
 sudo vps-toolkit pf install --archive ./realm-x86_64-unknown-linux-musl.tar.gz
 
 # 转发规则增删改查（默认仅保存配置；加上 --apply 才会平滑重启生效，启动失败自动回滚）

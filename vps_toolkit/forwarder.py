@@ -12,6 +12,61 @@ from .network import fetch
 from .platform import detect, service
 
 
+XWPF_BASE = 'https://v4.gh-proxy.org/https://raw.githubusercontent.com/zywe03/realm-xwPF/main'
+XWPF_REPAIR_SCRIPT = r'''set -e
+
+# 1. 设置加速源
+BASE="https://v4.gh-proxy.org/https://raw.githubusercontent.com/zywe03/realm-xwPF/main"
+
+# 2. 下载主脚本
+mkdir -p /tmp/xwpf-install
+curl -fL --retry 5 --retry-all-errors \
+  --connect-timeout 10 --max-time 120 \
+  "$BASE/xwPF.sh" -o /tmp/xwpf-install/xwPF.sh
+
+# 3. 检查下载内容
+test -s /tmp/xwpf-install/xwPF.sh
+grep -q 'REPO_RAW_URL=' /tmp/xwpf-install/xwPF.sh
+
+# 4. 自动替换仓库地址为加速源
+sed -i \
+  "s#^REPO_RAW_URL=.*#REPO_RAW_URL=\"https://v4.gh-proxy.org/https://raw.githubusercontent.com/zywe03/realm-xwPF/main\"#" \
+  /tmp/xwpf-install/xwPF.sh
+
+# 5. 检查替换结果
+grep '^REPO_RAW_URL=' /tmp/xwpf-install/xwPF.sh
+
+# 6. Bash 语法检查
+bash -n /tmp/xwpf-install/xwPF.sh
+
+# 7. 执行安装
+bash /tmp/xwpf-install/xwPF.sh install
+'''
+
+
+def repair(ctx, interactive=False):
+    ctx.require_root()
+    shortcut = ctx.path('/usr/local/bin/pf')
+    placeholder = None
+    if shortcut.exists() and not shortcut.is_symlink():
+        if 'VPS_TOOLKIT_MANAGED' in shortcut.read_text(errors='replace')[:300]:
+            placeholder = (shortcut.read_bytes(), shortcut.stat().st_mode & 0o777)
+            shortcut.unlink()
+    try:
+        result = ctx.execute(['bash', '-c', XWPF_REPAIR_SCRIPT],
+                             timeout=None if interactive else 600, check=True, interactive=interactive)
+    except Exception:
+        if placeholder is not None and not shortcut.exists():
+            atomic(shortcut, placeholder[0], placeholder[1])
+        raise
+    ctx.event('pf.repair', source=XWPF_BASE, returncode=result.returncode)
+    payload = {'action': '安装/修复 xwPF', 'returncode': result.returncode,
+               'note': '已通过加速源执行 xwPF.sh install 完成安装/修复；终端可直接输入 pf 打开管理面板'}
+    if not interactive and result.stdout:
+        payload['output'] = result.stdout
+    return payload
+
+
 def address(value, listen=False):
     match = re.fullmatch(r'(\[[0-9a-fA-F:%.]+\]|[A-Za-z0-9_.-]+):(\d+)', value or '')
     if not match or not 1 <= int(match.group(2)) <= 65535:
