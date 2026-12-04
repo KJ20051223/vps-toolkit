@@ -466,16 +466,18 @@ class Session:
                 with tempfile.TemporaryFile(prefix='payload-', dir=str(self.ctx.path(self.initial['state_dir']))) as output:
                     while actual < expected:
                         permitted = self.gate.acquire(expected - actual)
-                        chunk = response.read1(permitted)
-                        if not chunk:
-                            raise OSError('下载提前中断')
-                        # Account before any fallible disk write or cancellation check.
-                        actual += len(chunk)
-                        self._add_received(len(chunk))
-                        on_chunk(len(chunk))
-                        if hasher is not None:
-                            hasher.update(chunk)
-                        output.write(chunk)
+                        while permitted > 0 and actual < expected:
+                            chunk = response.read1(min(permitted, expected - actual))
+                            if not chunk:
+                                raise OSError('下载提前中断')
+                            # Account before any fallible disk write or cancellation check.
+                            actual += len(chunk)
+                            self._add_received(len(chunk))
+                            on_chunk(len(chunk))
+                            if hasher is not None:
+                                hasher.update(chunk)
+                            output.write(chunk)
+                            permitted -= len(chunk)
                 if actual != amount:
                     raise OSError('资源长度不足本次分段')
                 return address, country
